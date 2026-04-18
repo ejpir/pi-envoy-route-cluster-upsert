@@ -1,0 +1,15 @@
+# Optional Azure DevOps pipeline to gate skill changes.
+# Run manually or include as a template in your main pipeline.
+trigger: none
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - checkout: self
+
+  - script: |
+      python3 --version
+      .pi/skills/envoy-route-cluster-upsert/scripts/quality_gate.sh
+    displayName: "Run envoy-route-cluster-upsert quality gate"

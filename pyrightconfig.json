@@ -1,0 +1,25 @@
+{
+  "include": [
+    "scripts",
+    "tests"
+  ],
+  "exclude": [
+    "**/__pycache__"
+  ],
+  "typeCheckingMode": "basic",
+  "reportMissingImports": "error",
+  "reportMissingTypeStubs": "none",
+  "venvPath": ".",
+  "pythonVersion": "3.14",
+  "executionEnvironments": [
+    {
+      "root": "tests",
+      "extraPaths": [
+        "scripts"
+      ]
+    },
+    {
+      "root": "scripts"
+    }
+  ]
+}

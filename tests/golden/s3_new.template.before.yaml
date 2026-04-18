@@ -1,0 +1,30 @@
+static_resources:
+  listeners:
+    - address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 8443
+      filter_chains:
+        - filters:
+            - typed_config:
+                route_config:
+                  virtual_hosts:
+                    - name: dtap_test
+                      domains:
+                        - test.local
+                      routes:
+                        - match: { prefix: "/app/form" }
+                          route:
+                            cluster: s3_cluster
+                            host_rewrite_literal: s3.eu-west-1.amazonaws.com
+                            prefix_rewrite: /existing
+                            timeout: 60s
+                        - match: { prefix: "/app/next" }
+                          route:
+                            cluster: existing_http_cluster
+                            host_rewrite_literal: next.example
+                            timeout: 60s
+  clusters:
+    - name: s3_cluster
+    - name: existing_http_cluster
+    - name: envoy_admin

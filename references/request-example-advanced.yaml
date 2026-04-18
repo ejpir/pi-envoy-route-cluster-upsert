@@ -1,0 +1,15 @@
+requests:
+  - context: bq-az-ccm-bewindvoering
+    forward_host: bq-az-ccm-bewindvoering.ils-${otap.stage.letter}.aws.insim.biz
+    flavor: bq
+    match: auto
+
+  - context: /app/new-ssr-page
+    forward_host: fe-cms-blueriq-ssr-${otap.stage.lowercase}.fe.cms-${eotap.stage.dt.a.p}-k8s.aws.insim.biz
+    flavor: http
+    match: auto
+
+  - context: /app/new-mfe
+    flavor: s3
+    match: auto
+    s3_prefix_rewrite: /statics-example.${eotap.stage.lowercase}.brkr.aws.insim.biz/app/new-mfe

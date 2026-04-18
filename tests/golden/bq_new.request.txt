@@ -1,0 +1,1 @@
+- proxy context: bq-golden with forward host: backend-golden.example

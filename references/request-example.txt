@@ -1,0 +1,7 @@
+- proxy context: bq-az-ccm-bewindvoering with forward host: bq-az-ccm-bewindvoering.ils-${otap.stage.letter}.aws.insim.biz
+- proxy context: bq-az-ccm-inlevenzijn with forward host: bq-az-ccm-inlevenzijn.ils-${otap.stage.letter}.aws.insim.biz
+- proxy context: bq-az-ccm-overlijden with forward host: bq-az-ccm-overlijden.ils-${otap.stage.letter}.aws.insim.biz
+- proxy context: bq-az-ccm-persoonsgegevens with forward host: bq-az-ccm-persoonsgegevens.ils-${otap.stage.letter}.aws.insim.biz
+- proxy context: bq-az-ccm-telefoon with forward host: bq-az-ccm-telefoon.ils-${otap.stage.letter}.aws.insim.biz
+- proxy context: bq-az-ccm-verhuizen with forward host: bq-az-ccm-verhuizen.ils-${otap.stage.letter}.aws.insim.biz
+- proxy context: bq-az-ubo-registration with forward host: bq-az-ubo-registration.ils-${otap.stage.letter}.aws.insim.biz

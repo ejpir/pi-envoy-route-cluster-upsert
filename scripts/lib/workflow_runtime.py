@@ -1,0 +1,307 @@
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from lib.enums import NextStepEnum, WorkflowErrorKind, WorkflowStatusEnum
+from lib.models import CommandEnvelope, TransitionOutput, WorkflowOutput
+from lib.typing_helpers import JSONDict, is_dict_str_any, is_json_dict, is_list_of_dict_str_any
+from workflow_state_machine import (
+    InvalidTransitionError,
+    WorkflowEvent,
+    WorkflowState,
+    classify_apply_result,
+    classify_check_result,
+    transition,
+)
+
+WORKFLOW_SCHEMA_VERSION = "upsert-workflow-v1"
+
+
+@dataclass
+class CommandResult:
+    command: list[str]
+    return_code: int
+    payload: JSONDict | None
+    stdout: str
+    stderr: str
+
+
+@dataclass
+class WorkflowContext:
+    state: WorkflowState
+    transitions: list[TransitionOutput]
+    check_result: CommandResult | None = None
+    apply_result: CommandResult | None = None
+    error_kind: WorkflowErrorKind | None = None
+
+
+def load_request_text(args: argparse.Namespace) -> str:
+    if args.request_text is not None:
+        content = args.request_text
+    elif args.request_file == Path("-"):
+        content = sys.stdin.read()
+    else:
+        if not args.request_file.exists():
+            raise FileNotFoundError(f"Request file not found: {args.request_file}")
+        content = args.request_file.read_text(encoding="utf-8")
+    if not content.strip():
+        raise ValueError("No proxy-context input received.")
+    return content
+
+
+def hash_file_if_exists(path: Path) -> str | None:
+    if not path.exists():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def run_command(command: list[str]) -> CommandResult:
+    proc = subprocess.run(command, capture_output=True, text=True)
+    payload: JSONDict | None = None
+    if proc.stdout.strip():
+        try:
+            loaded = json.loads(proc.stdout)
+            if is_json_dict(loaded):
+                payload = loaded
+            else:
+                payload = {"status": "error", "message": "JSON output was not an object."}
+        except json.JSONDecodeError:
+            payload = {
+                "status": "error",
+                "message": "Failed to decode JSON output from upsert script.",
+                "raw_stdout": proc.stdout,
+            }
+    return CommandResult(command=command, return_code=proc.returncode, payload=payload, stdout=proc.stdout, stderr=proc.stderr)
+
+
+def build_upsert_base_command(args: argparse.Namespace, request_file_path: Path) -> list[str]:
+    cmd = [
+        sys.executable,
+        str(args.upsert_script),
+        "--request-file",
+        str(request_file_path),
+        "--template",
+        str(args.template),
+        "--values-file",
+        str(args.values_file),
+        "--env-tag",
+        args.env_tag,
+        "--route-anchor-bq",
+        args.route_anchor_bq,
+        "--route-anchor-s3",
+        args.route_anchor_s3,
+        "--route-anchor-http",
+        args.route_anchor_http,
+        "--cluster-anchor-bq",
+        args.cluster_anchor_bq,
+        "--cluster-anchor-s3",
+        args.cluster_anchor_s3,
+        "--cluster-anchor-http",
+        args.cluster_anchor_http,
+        "--virtual-host-regex",
+        args.virtual_host_regex,
+        "--json",
+    ]
+    cmd.append("--warn-only" if args.warning_policy == "warn" else "--fail-on-warnings")
+    if args.strict_placeholders:
+        cmd.append("--strict-placeholders")
+    if args.diff:
+        cmd.append("--diff")
+    return cmd
+
+
+def serialize_transition_record(record: Any) -> TransitionOutput:
+    return TransitionOutput(
+        from_state=record.from_state.value,
+        event=record.event.value,
+        to_state=record.to_state.value,
+        actions=[action.value for action in record.actions],
+    )
+
+
+def append_transition(ctx: WorkflowContext, event: WorkflowEvent) -> None:
+    record = transition(ctx.state, event)
+    ctx.transitions.append(serialize_transition_record(record))
+    ctx.state = record.to_state
+
+
+def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2)
+    with tempfile.NamedTemporaryFile("w", delete=False, dir=str(path.parent), encoding="utf-8") as tmp:
+        tmp.write(text)
+        tmp.write("\n")
+        tmp_path = Path(tmp.name)
+    tmp_path.replace(path)
+
+
+def load_state_file(path: Path) -> JSONDict:
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    if not is_json_dict(loaded):
+        raise ValueError(f"State file does not contain a JSON object: {path}")
+    return loaded
+
+
+def validate_approval_state(state_file: Path, request_hash: str, template_hash: str | None) -> None:
+    if not state_file.exists():
+        raise ValueError("Approval requires an existing --state-file generated by a prior planning run.")
+    saved = load_state_file(state_file)
+    if saved.get("state") != WorkflowState.WAITING_APPROVAL.value:
+        raise ValueError("State file is not awaiting approval. Re-run planning first.")
+    if saved.get("request_hash") != request_hash:
+        raise ValueError("Request hash mismatch between planning and approval runs.")
+    if saved.get("template_hash") != template_hash:
+        raise ValueError("Template hash mismatch between planning and approval runs.")
+
+
+def message_for_state(ctx: WorkflowContext) -> str:
+    if ctx.state == WorkflowState.DONE_NO_CHANGE and ctx.check_result and ctx.check_result.payload:
+        return str(ctx.check_result.payload.get("message") or "No changes required.")
+    if ctx.state == WorkflowState.WAITING_APPROVAL:
+        return "Changes are required. Awaiting explicit approval before apply."
+    if ctx.state == WorkflowState.DONE_APPLIED and ctx.apply_result and ctx.apply_result.payload:
+        return str(ctx.apply_result.payload.get("message") or "Apply completed.")
+    if ctx.error_kind == WorkflowErrorKind.APPROVAL_REJECTED:
+        return "Apply was explicitly rejected. No changes were written."
+    if ctx.error_kind == WorkflowErrorKind.APPLY_ERROR and ctx.apply_result and ctx.apply_result.payload:
+        return str(ctx.apply_result.payload.get("message") or "Workflow failed during apply stage.")
+    if ctx.check_result and ctx.check_result.payload:
+        return str(ctx.check_result.payload.get("message") or "Workflow failed during check stage.")
+    if ctx.apply_result and ctx.apply_result.payload:
+        return str(ctx.apply_result.payload.get("message") or "Workflow failed during apply stage.")
+    return "Workflow failed."
+
+
+def status_for_state(state: WorkflowState) -> WorkflowStatusEnum:
+    if state == WorkflowState.DONE_NO_CHANGE:
+        return WorkflowStatusEnum.PASSED
+    if state == WorkflowState.DONE_APPLIED:
+        return WorkflowStatusEnum.APPLIED
+    if state == WorkflowState.WAITING_APPROVAL:
+        return WorkflowStatusEnum.WAITING_APPROVAL
+    if state == WorkflowState.ERROR:
+        return WorkflowStatusEnum.ERROR
+    return WorkflowStatusEnum.RUNNING
+
+
+def exit_code_for_context(ctx: WorkflowContext) -> int:
+    if ctx.state in {WorkflowState.DONE_NO_CHANGE, WorkflowState.DONE_APPLIED}:
+        return 0
+    if ctx.state == WorkflowState.WAITING_APPROVAL:
+        return 2
+    if ctx.state == WorkflowState.ERROR:
+        return 1 if ctx.error_kind in {WorkflowErrorKind.CHECK_ERROR, WorkflowErrorKind.APPLY_ERROR, WorkflowErrorKind.INVALID_TRANSITION, WorkflowErrorKind.RUNTIME_ERROR} else 2
+    return 1
+
+
+def effective_payload(ctx: WorkflowContext) -> JSONDict | None:
+    if ctx.apply_result and ctx.apply_result.payload is not None:
+        return ctx.apply_result.payload
+    if ctx.check_result and ctx.check_result.payload is not None:
+        return ctx.check_result.payload
+    return None
+
+
+def build_output(args: argparse.Namespace, request_hash: str | None, template_hash: str | None, ctx: WorkflowContext) -> dict[str, Any]:
+    check_payload = ctx.check_result.payload if ctx.check_result else None
+    apply_payload = ctx.apply_result.payload if ctx.apply_result else None
+    payload = effective_payload(ctx) or {}
+    changes_required = bool(check_payload.get("changes_required")) if check_payload is not None else False
+    raw_summary = payload.get("summary")
+    summary = raw_summary if is_dict_str_any(raw_summary) else None
+    raw_warnings = payload.get("warnings")
+    warnings = raw_warnings if is_list_of_dict_str_any(raw_warnings) else []
+    raw_additions = payload.get("additions")
+    additions = raw_additions if is_dict_str_any(raw_additions) else None
+    raw_normalization = payload.get("normalization")
+    normalization = raw_normalization if is_list_of_dict_str_any(raw_normalization) else None
+    output = WorkflowOutput(
+        schema_version=WORKFLOW_SCHEMA_VERSION,
+        state=ctx.state.value,
+        status=status_for_state(ctx.state),
+        template=str(args.template),
+        template_hash=template_hash,
+        request_hash=request_hash,
+        approved=bool(args.approve),
+        virtual_host_regex=args.virtual_host_regex,
+        target_virtual_host=str(payload.get("target_virtual_host")) if payload.get("target_virtual_host") is not None else None,
+        transitions=ctx.transitions,
+        changes_required=changes_required,
+        next_step=NextStepEnum.APPLY if ctx.state == WorkflowState.WAITING_APPROVAL else NextStepEnum.NONE,
+        message=message_for_state(ctx),
+        summary=summary,
+        warnings=warnings,
+        additions=additions,
+        normalization=normalization,
+        check=CommandEnvelope(ctx.check_result.return_code, check_payload) if ctx.check_result else None,
+        apply=CommandEnvelope(ctx.apply_result.return_code, apply_payload) if ctx.apply_result else None,
+        error_kind=ctx.error_kind,
+    )
+    return output.to_dict()
+
+
+def print_human(output: dict[str, Any]) -> None:
+    print(f"State: {output['state']}")
+    print(f"Status: {output['status']}")
+    print(f"Message: {output['message']}")
+    if output.get("target_virtual_host"):
+        print(f"Target virtual host: {output['target_virtual_host']}")
+    if output.get("summary"):
+        print(f"Summary: {json.dumps(output['summary'])}")
+    print("Changes required: yes" if output.get("changes_required") else "Changes required: no")
+    if output["state"] == WorkflowState.WAITING_APPROVAL.value:
+        print("Next: re-run with --approve to apply this exact plan." if output.get("summary") else "Next: re-run with --approve to apply.")
+
+
+def run_workflow(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    request_hash: str | None = None
+    template_hash = hash_file_if_exists(args.template)
+    ctx = WorkflowContext(state=WorkflowState.INPUT_CAPTURE, transitions=[])
+    try:
+        request_text = load_request_text(args)
+        request_hash = hashlib.sha256(request_text.encode("utf-8")).hexdigest()
+        if args.approve and args.state_file:
+            validate_approval_state(args.state_file, request_hash, template_hash)
+        append_transition(ctx, WorkflowEvent.REQUEST_CAPTURED)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            request_file = Path(tmpdir) / "request.txt"
+            request_file.write_text(request_text, encoding="utf-8")
+            base_cmd = build_upsert_base_command(args, request_file)
+            ctx.check_result = run_command(base_cmd + ["--check-only"])
+            check_event = classify_check_result(ctx.check_result.return_code, ctx.check_result.payload)
+            append_transition(ctx, check_event)
+            if check_event == WorkflowEvent.CHECK_ERROR:
+                ctx.error_kind = WorkflowErrorKind.CHECK_ERROR
+            elif check_event == WorkflowEvent.CHECK_FAILED_MANUAL:
+                ctx.error_kind = WorkflowErrorKind.MANUAL_REVIEW_REQUIRED
+            if ctx.state == WorkflowState.WAITING_APPROVAL:
+                if args.reject:
+                    append_transition(ctx, WorkflowEvent.APPROVAL_REJECTED)
+                    ctx.error_kind = WorkflowErrorKind.APPROVAL_REJECTED
+                elif args.approve:
+                    append_transition(ctx, WorkflowEvent.APPROVAL_GRANTED)
+                    ctx.apply_result = run_command(base_cmd + ["--apply"])
+                    apply_event = classify_apply_result(ctx.apply_result.return_code, ctx.apply_result.payload)
+                    append_transition(ctx, apply_event)
+                    if apply_event == WorkflowEvent.APPLY_FAILED:
+                        ctx.error_kind = WorkflowErrorKind.APPLY_ERROR
+                else:
+                    append_transition(ctx, WorkflowEvent.APPROVAL_DEFERRED)
+    except InvalidTransitionError as exc:
+        ctx.state = WorkflowState.ERROR
+        ctx.error_kind = WorkflowErrorKind.INVALID_TRANSITION
+        ctx.transitions.append(TransitionOutput(from_state=ctx.state.value, event="invalid_transition", to_state=WorkflowState.ERROR.value, actions=["report_error"], details=str(exc)))
+    except Exception as exc:
+        ctx.state = WorkflowState.ERROR
+        ctx.error_kind = WorkflowErrorKind.RUNTIME_ERROR
+        ctx.transitions.append(TransitionOutput(from_state=ctx.state.value, event="runtime_exception", to_state=WorkflowState.ERROR.value, actions=["report_error"], details=str(exc)))
+    output = build_output(args, request_hash, template_hash, ctx)
+    return exit_code_for_context(ctx), output

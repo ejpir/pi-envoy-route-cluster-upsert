@@ -1,0 +1,6 @@
+requests:
+  - context: /app/s3-golden
+    flavor: s3
+    match: path+prefix
+    forward_host: s3.eu-west-1.amazonaws.com
+    s3_prefix_rewrite: /artifacts/s3-golden

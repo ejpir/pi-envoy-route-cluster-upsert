@@ -1,0 +1,18 @@
+ROUTE_STATUS_SKIP_EXISTS = "skip_exists"
+ROUTE_STATUS_SKIP_OVERLAP = "skip_overlap"
+ROUTE_STATUS_APPLY = "apply"
+ROUTE_STATUS_SKIP = "skip"
+
+CLUSTER_STATUS_SKIP_EXISTS = "skip_exists"
+CLUSTER_STATUS_APPLY = "apply"
+CLUSTER_STATUS_SKIP = "skip"
+
+WARNING_CODE_EXISTING_ROUTE_DIFFERENT_CLUSTER = "existing_route_different_cluster"
+WARNING_CODE_EXISTING_ROUTE_MATCH_STYLE_DIFFERS = "existing_route_match_style_differs"
+WARNING_CODE_MISSING_CLUSTER_HOST = "missing_cluster_host"
+WARNING_CODE_UNKNOWN_PLACEHOLDER_NORMALIZED = "unknown_placeholder_normalized"
+WARNING_CODE_UNKNOWN_PLACEHOLDER_KEPT = "unknown_placeholder_kept"
+WARNING_CODE_GENERIC = "warning"
+
+NEXT_STEP_APPLY = "apply"
+NEXT_STEP_NONE = "none"

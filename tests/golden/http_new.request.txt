@@ -1,0 +1,5 @@
+requests:
+  - context: /app/http-golden
+    forward_host: backend-http-golden.example
+    flavor: http
+    match: path
